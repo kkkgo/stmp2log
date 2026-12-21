@@ -19,6 +19,17 @@ const MAX_OUT: usize = 64 * 1024;
 
 const RSA_BITS: u32 = 2048;
 
+const _: () = {
+    const MIN: usize = 2 * size_of::<usize>();
+    assert!(
+        size_of::<ssl_config>() >= MIN
+            && size_of::<ssl_context>() >= MIN
+            && size_of::<x509_crt>() >= MIN
+            && size_of::<pk_context>() >= MIN,
+        "bindgen produced truncated mbedTLS structs; build with libclang older than 22 (set LIBCLANG_PATH)"
+    );
+};
+
 unsafe extern "C" fn rng(_ctx: *mut c_void, buf: *mut c_uchar, len: size_t) -> c_int {
     let out = unsafe { std::slice::from_raw_parts_mut(buf, len) };
     match getrandom::getrandom(out) {
