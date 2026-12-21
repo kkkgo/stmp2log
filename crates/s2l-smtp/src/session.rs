@@ -1,7 +1,7 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::{AuthPolicy, Config, Delivered};
 
@@ -474,6 +474,29 @@ where
 }
 struct TooBig;
 
+async fn read_capped_line<R: AsyncBufRead + Unpin>(
+    rd: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let chunk = rd.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let used = end.map_or(chunk.len(), |pos| pos + 1);
+        let keep = used.min(limit.saturating_sub(buf.len()));
+        buf.extend_from_slice(&chunk[..keep]);
+        total = total.saturating_add(used);
+        rd.consume(used);
+        if end.is_some() {
+            return Ok(total);
+        }
+    }
+}
+
 async fn read_data<S>(
     rd: &mut BufReader<&mut S>,
     cfg: &Config,
@@ -481,20 +504,43 @@ async fn read_data<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    let mut out: Vec<u8> = Vec::with_capacity(cfg.max_size.min(4096));
     let mut line = Vec::with_capacity(256);
     let mut too_big = false;
 
     loop {
         line.clear();
-        let n = tokio::time::timeout(cfg.timeout, rd.read_until(b'\n', &mut line))
-            .await
-            .unwrap_or(Ok(0))?;
+        let remaining = cfg.max_size.saturating_sub(out.len());
+
+        let limit = if too_big {
+            3
+        } else {
+            remaining.saturating_add(3)
+        };
+        let n =
+            match tokio::time::timeout(cfg.timeout, read_capped_line(rd, &mut line, limit)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    let partial = trim_eol(&line);
+                    let body = if partial.starts_with(b"..") {
+                        &partial[1..]
+                    } else {
+                        partial
+                    };
+                    if !line.is_empty()
+                        && partial != b"."
+                        && (line.len() >= limit || body.len().saturating_add(2) > remaining)
+                    {
+                        too_big = true;
+                    }
+                    break;
+                }
+            };
         if n == 0 {
             break;
         }
         let body = trim_eol(&line);
-        if body == b"." {
+        if n == line.len() && body == b"." {
             break;
         }
 
@@ -504,7 +550,7 @@ where
             body
         };
 
-        if out.len() + body.len() + 2 > cfg.max_size {
+        if n > line.len() || body.len().saturating_add(2) > remaining {
             too_big = true;
         }
         if !too_big {
@@ -524,10 +570,7 @@ async fn read_line<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let n = rd.read_until(b'\n', buf).await?;
-    if buf.len() > MAX_LINE {
-        buf.truncate(MAX_LINE);
-    }
+    let n = read_capped_line(rd, buf, MAX_LINE).await?;
     if n > 0 {
         tr.cmd(trim_eol(buf));
     }
@@ -551,7 +594,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut line = Vec::new();
-    let n = match tokio::time::timeout(cfg.timeout, rd.read_until(b'\n', &mut line)).await {
+    let n = match tokio::time::timeout(cfg.timeout, read_capped_line(rd, &mut line, MAX_LINE)).await
+    {
         Ok(r) => r?,
         Err(_) => {
             tr.note("timed out waiting for the AUTH response");
@@ -561,9 +605,6 @@ where
     if n == 0 {
         tr.note("peer hung up during AUTH");
         return Ok(AuthLine::Gone);
-    }
-    if line.len() > MAX_LINE {
-        line.truncate(MAX_LINE);
     }
     let body = trim_eol(&line);
     if body == b"*" {
@@ -839,6 +880,193 @@ mod protocol {
     async fn run_script(script: &[u8]) -> Harness {
         let (c, rx) = cfg();
         dialog(script, c, rx).await
+    }
+
+    #[tokio::test]
+    async fn capped_lines_bound_memory_before_newline_or_eof() {
+        struct EndlessPrefix {
+            left: usize,
+        }
+        impl tokio::io::AsyncRead for EndlessPrefix {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                unreachable!("only the buffered interface is used")
+            }
+        }
+        impl AsyncBufRead for EndlessPrefix {
+            fn poll_fill_buf(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<&[u8]>> {
+                static CHUNK: [u8; 8192] = [b'x'; 8192];
+                if self.left == 0 {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(Ok(&CHUNK[..self.left.min(CHUNK.len())]))
+                }
+            }
+            fn consume(mut self: std::pin::Pin<&mut Self>, amount: usize) {
+                self.left -= amount;
+            }
+        }
+        let mut reader = EndlessPrefix {
+            left: 8 * 1024 * 1024,
+        };
+        let mut retained = Vec::new();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut read = std::pin::pin!(read_capped_line(&mut reader, &mut retained, MAX_LINE));
+            assert!(std::future::Future::poll(read.as_mut(), &mut cx).is_pending());
+        }
+        assert_eq!(reader.left, 0);
+        assert_eq!(retained.len(), MAX_LINE);
+        assert!(
+            retained.capacity() <= 2 * MAX_LINE,
+            "retained capacity must not grow with the discarded input"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_data_without_a_newline_cannot_be_accepted_on_timeout() {
+        for size in [63, 64, 65, 67, 128 * 1024] {
+            let (mut cfg, mut rx) = cfg();
+            cfg.max_size = 64;
+            cfg.timeout = std::time::Duration::from_millis(20);
+            let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+            let task = tokio::spawn(async move {
+                run(
+                    &mut server,
+                    &mut State::default(),
+                    &cfg,
+                    peer(),
+                    false,
+                    true,
+                    &Trace::new(false, peer()),
+                )
+                .await
+            });
+            client.write_all(b"DATA\r\n").await.unwrap();
+            client.write_all(&vec![b'x'; size]).await.unwrap();
+
+            let mut replies = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.read_to_string(&mut replies),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            task.await.unwrap().unwrap();
+            assert!(
+                replies.contains("552 5.3.4"),
+                "oversize DATA must be rejected: {replies:?}"
+            );
+            assert!(!replies.contains("message accepted"));
+            assert!(
+                rx.try_recv().is_err(),
+                "a timed out oversized prefix must not become an empty message"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn long_commands_and_auth_responses_drain_without_losing_the_next_command() {
+        for prefix in [b"NOOP ".as_slice(), b"AUTH PLAIN\r\n".as_slice()] {
+            let mut script = prefix.to_vec();
+            script.extend_from_slice(&vec![b'x'; 96 * 1024]);
+            script.extend_from_slice(b"QUIT\r\nNOOP\r\nQUIT\r\n");
+            let h = run_script(&script).await;
+            assert_eq!(
+                h.codes(),
+                if prefix.starts_with(b"AUTH") {
+                    vec!["220", "334", "235", "250", "221"]
+                } else {
+                    vec!["220", "250", "250", "221"]
+                }
+            );
+            assert!(h.got.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn data_size_boundaries_preserve_dot_unstuffing_and_session_sync() {
+        for max in [0usize, 1, 2, 3, 63, 64, 65, 4096] {
+            for size in [max.saturating_sub(2), max, max + 1, 96 * 1024] {
+                for dot_stuffed in [false, true] {
+                    let (mut c, rx) = cfg();
+                    c.max_size = max;
+                    let mut script = b"DATA\r\n".to_vec();
+                    let mut expected = vec![b'x'; size];
+                    if dot_stuffed {
+                        script.push(b'.');
+                        expected.insert(0, b'.');
+                    }
+                    script.extend_from_slice(&expected);
+                    script.extend_from_slice(b"\n.\r\nNOOP\r\nQUIT\r\n");
+                    expected.extend_from_slice(b"\r\n");
+                    let h = dialog(&script, c, rx).await;
+                    let accepted = expected.len() <= max;
+                    assert_eq!(
+                        h.codes(),
+                        vec![
+                            "220",
+                            "354",
+                            if accepted { "250" } else { "552" },
+                            "250",
+                            "221"
+                        ]
+                    );
+                    assert_eq!(h.got.len(), usize::from(accepted));
+                    if accepted {
+                        assert_eq!(h.got[0].data, expected);
+                    }
+                }
+            }
+        }
+        let (mut c, rx) = cfg();
+        c.max_size = 0;
+        let h = dialog(b"DATA\n.\nQUIT\n", c, rx).await;
+        assert_eq!(
+            h.got.len(),
+            1,
+            "an empty message still fits a zero-byte limit"
+        );
+        assert!(h.got[0].data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn data_stream_matches_the_previous_semantics_under_all_small_buffer_sizes() {
+        let script = b"first\n..dot\r\n\ntrailing\r\n.\r\nNOOP\r\n";
+        for capacity in 1..=script.len() {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            client.write_all(script).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut rd = BufReader::with_capacity(capacity, &mut server);
+            let (c, _) = cfg();
+            let data = read_data(&mut rd, &c).await.unwrap().ok().unwrap();
+            assert_eq!(data, b"first\r\n.dot\r\n\r\ntrailing\r\n");
+            let mut next = Vec::new();
+            read_line(&mut rd, &Trace::new(false, peer()), &mut next)
+                .await
+                .unwrap();
+            assert_eq!(next, b"NOOP\r\n");
+        }
+        for (body, max, accepted) in [
+            (b"unfinished".as_slice(), 12, true),
+            (b"unfinished", 11, false),
+        ] {
+            let (mut c, rx) = cfg();
+            c.max_size = max;
+            let h = dialog(&[b"DATA\n", body].concat(), c, rx).await;
+            assert_eq!(
+                h.got.len(),
+                usize::from(accepted),
+                "EOF compatibility must respect the byte limit"
+            );
+        }
     }
 
     async fn dialog_no_greeting(script: &[u8]) -> Harness {

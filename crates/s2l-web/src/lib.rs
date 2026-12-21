@@ -100,17 +100,22 @@ pub fn urldecode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(v) => {
-                    out.push(v);
-                    i += 3;
-                }
+            b'%' if i + 2 < b.len() => {
+                match std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                {
+                    Some(v) => {
+                        out.push(v);
+                        i += 3;
+                    }
 
-                Err(_) => {
-                    out.push(b'%');
-                    i += 1;
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
                 }
-            },
+            }
             b'+' => {
                 out.push(b' ');
                 i += 1;
@@ -170,6 +175,18 @@ mod tests {
         assert_eq!(urldecode("50%"), "50%");
         assert_eq!(urldecode("%zz"), "%zz");
         assert_eq!(urldecode("a%2"), "a%2");
+    }
+
+    #[test]
+    fn malformed_percent_sequences_preserve_unicode_search_terms() {
+        for value in ["%中", "%A中", "%é", "%🙂", "%", "%G0", "中%"] {
+            assert_eq!(
+                urldecode(value),
+                value,
+                "malformed escapes must remain searchable"
+            );
+        }
+        assert_eq!(urldecode("%中+%E6%B8%A9%E5%BA%A6"), "%中 温度");
     }
 
     #[test]

@@ -453,12 +453,11 @@ pub fn load_compat_tls(data: &Path, names: &[String]) -> Result<CompatTls, SmtpE
 }
 
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = tls::provider().install_default();
 }
 
 #[cfg(test)]
 fn tls_stub() -> Arc<rustls::ServerConfig> {
-    install_crypto_provider();
     let dir = std::env::temp_dir().join(format!(
         "s2l-tlsstub-{}",
         std::time::SystemTime::now()

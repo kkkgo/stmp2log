@@ -8,4 +8,3 @@ license.workspace = true
 serde = { workspace = true }
 base64 = { workspace = true }
 encoding_rs = { workspace = true }
-thiserror = { workspace = true }

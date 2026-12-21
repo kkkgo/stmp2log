@@ -174,6 +174,7 @@ impl Pipeline {
         let group = state.classify(&target);
         let subject = mail.subject.clone();
         let text = mail.text.clone();
+        let headers = mail.headers.clone();
 
         let rec = match self.store.append(NewMessage {
             received_at: log::now_ms(),
@@ -192,6 +193,8 @@ impl Pipeline {
                 log::error(&format!("could not store the message: {e}"));
                 return Some(NotifyJob {
                     id: 0,
+                    rcpt: d.rcpt.clone(),
+                    headers,
                     subject,
                     from,
                     from_name,
@@ -235,6 +238,8 @@ impl Pipeline {
         });
         Some(NotifyJob {
             id: rec.id,
+            rcpt: d.rcpt.clone(),
+            headers,
             subject,
             from,
             from_name,
@@ -308,11 +313,11 @@ impl Pipeline {
             from_name: &job.from_name,
             subject: &job.subject,
             body: &job.body,
-            rcpt: &[],
+            rcpt: &job.rcpt,
             peer_ip: &job.peer,
             group: &group_id,
             auth_user: &job.auth_user,
-            headers: &[],
+            headers: &job.headers,
         };
 
         let base = self.link_base();
@@ -698,6 +703,9 @@ enum Verdict {
 }
 
 pub struct NotifyJob {
+    pub rcpt: Vec<String>,
+    pub headers: Vec<(String, String)>,
+
     pub id: u64,
     pub subject: String,
     pub from: String,
@@ -978,6 +986,117 @@ mod tests {
             payload: s2l_notify::Payload::default(),
             email_to: vec![],
         })
+    }
+
+    #[tokio::test]
+    async fn notification_rules_keep_recipients_and_headers_even_if_storage_fails() {
+        use s2l_store::{Condition, Field, Op};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                sent.send(body).unwrap();
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                reader.get_mut().shutdown().await.unwrap();
+            }
+        });
+        for fail_storage in [false, true] {
+            let dir = tmpdir("notify-fields");
+            let mut channel = unreachable_channel(1);
+            if let s2l_notify::Channel::Ntfy { server, .. } = &mut channel.channel {
+                *server = server_url.clone();
+            }
+            let mut state = State {
+                channels: vec![channel],
+                ..Default::default()
+            };
+            let conditions = [
+                (Field::Rcpt, Op::Equals, "ops@local", true),
+                (Field::Rcpt, Op::NotEquals, "ops@local", false),
+                (Field::Rcpt, Op::NotEquals, "absent@local", true),
+                (Field::Header("x-device".into()), Op::Equals, "ups", true),
+                (
+                    Field::Header("X-Device".into()),
+                    Op::NotEquals,
+                    "ups",
+                    false,
+                ),
+                (Field::Rcpt, Op::Empty, "", false),
+                (Field::Header("X-Device".into()), Op::Empty, "", false),
+            ];
+            let mut expected = Vec::new();
+            for (i, (field, op, value, matches)) in conditions.into_iter().enumerate() {
+                let mut rule = notify_everything(1);
+                rule.id = i as u32 + 1;
+                rule.name = format!("rule-{i}");
+                rule.matcher.conditions.push(Condition {
+                    field,
+                    op,
+                    value: value.into(),
+                    case_sensitive: false,
+                });
+                if matches {
+                    expected.push(rule.name.clone());
+                }
+                state.rules.push(rule);
+            }
+            let p = pipeline(&dir, state);
+            if fail_storage {
+                std::fs::create_dir(dir.join("000001.meta")).unwrap();
+            }
+            let mut mail = delivered(
+                "device@local",
+                "Subject: alarm\r\nX-Device: UPS\r\n\r\ntemperature high",
+            );
+            mail.rcpt = vec!["first@local".into(), "ops@local".into()];
+            let job = p.ingest(mail).unwrap();
+            assert_eq!(job.id == 0, fail_storage);
+            p.clone().notify(job).await;
+            let logs = p.notify_log();
+            assert!(logs.iter().all(|entry| entry.ok), "{logs:?}");
+            let mut actual: Vec<_> = logs.into_iter().map(|entry| entry.rule).collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected);
+            let mut requests = 0;
+            while let Ok(body) = received.try_recv() {
+                assert!(
+                    String::from_utf8(body)
+                        .unwrap()
+                        .contains("temperature high")
+                );
+                requests += 1;
+            }
+            assert_eq!(requests, expected.len());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

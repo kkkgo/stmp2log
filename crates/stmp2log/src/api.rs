@@ -13,6 +13,7 @@ use crate::state::{Access, ChannelCfg, Group, NotifyRule, State};
 
 #[derive(Clone)]
 pub struct Handler {
+    pub config_write: Arc<tokio::sync::Mutex<()>>,
     pub store: Arc<Store>,
     pub state: Arc<ArcSwap<State>>,
 
@@ -41,6 +42,24 @@ impl Handler {
     async fn route(self, req: ApiReq) -> Reply {
         let segs = req.segments();
         let m = req.method.as_str();
+
+        if matches!(
+            (m, segs.as_slice()),
+            ("POST", ["groups" | "channels" | "rules"])
+                | ("PUT", ["settings" | "access"])
+                | ("PUT" | "DELETE", ["groups" | "channels" | "rules", _])
+        ) {
+            let guard = self.config_write.clone().lock_owned().await;
+            return match blocking(move || {
+                let _guard = guard;
+                self.write_config(req)
+            })
+            .await
+            {
+                Ok(reply) => reply,
+                Err(e) => respond::error(500, &e),
+            };
+        }
 
         match (m, segs.as_slice()) {
             ("GET", ["auth", "challenge"]) => {
@@ -85,29 +104,16 @@ impl Handler {
             }
 
             ("GET", ["settings"]) => respond::ok(&json_of(&**self.settings.load())),
-            ("PUT", ["settings"]) => self.put_settings(&req).await,
 
             ("GET", ["groups"]) => respond::ok(&json_of(&self.state.load().groups)),
-            ("POST", ["groups"]) => self.add_group(&req),
-
-            ("PUT", ["groups", "order"]) => self.reorder_groups(&req),
-            ("PUT", ["groups", id]) => self.update_group(id, &req),
-            ("DELETE", ["groups", id]) => self.delete_group(id),
 
             ("GET", ["access"]) => respond::ok(&json_of(&self.state.load().access)),
-            ("PUT", ["access"]) => self.put_access(&req),
 
             ("GET", ["channels"]) => respond::ok(&json_of(&self.state.load().channels)),
-            ("POST", ["channels"]) => self.add_channel(&req),
-            ("PUT", ["channels", id]) => self.update_channel(id, &req),
-            ("DELETE", ["channels", id]) => self.delete_channel(id),
             ("POST", ["channels", id, "test"]) => self.test_channel(id).await,
             ("POST", ["channels", "test"]) => self.test_unsaved(&req).await,
 
             ("GET", ["rules"]) => respond::ok(&json_of(&self.state.load().rules)),
-            ("POST", ["rules"]) => self.add_rule(&req),
-            ("PUT", ["rules", id]) => self.update_rule(id, &req),
-            ("DELETE", ["rules", id]) => self.delete_rule(id),
 
             ("GET", ["notifications"]) => respond::ok(&json_of(&self.pipeline.notify_log())),
             ("GET", ["retry"]) => respond::ok(&json_of(&self.pipeline.retry_status())),
@@ -120,6 +126,25 @@ impl Handler {
             ("POST", ["push"]) => self.accept_push(&req).await,
 
             _ => respond::error(404, "no such endpoint"),
+        }
+    }
+
+    fn write_config(&self, req: ApiReq) -> Reply {
+        let segs = req.segments();
+        match (req.method.as_str(), segs.as_slice()) {
+            ("PUT", ["settings"]) => self.put_settings(&req),
+            ("POST", ["groups"]) => self.add_group(&req),
+            ("PUT", ["groups", "order"]) => self.reorder_groups(&req),
+            ("PUT", ["groups", id]) => self.update_group(id, &req),
+            ("DELETE", ["groups", id]) => self.delete_group(id),
+            ("PUT", ["access"]) => self.put_access(&req),
+            ("POST", ["channels"]) => self.add_channel(&req),
+            ("PUT", ["channels", id]) => self.update_channel(id, &req),
+            ("DELETE", ["channels", id]) => self.delete_channel(id),
+            ("POST", ["rules"]) => self.add_rule(&req),
+            ("PUT", ["rules", id]) => self.update_rule(id, &req),
+            ("DELETE", ["rules", id]) => self.delete_rule(id),
+            _ => respond::error(404, "no such configuration endpoint"),
         }
     }
 
@@ -259,12 +284,27 @@ impl Handler {
         let store = self.store.clone();
         let state = self.state.load_full();
         let changed = blocking(move || {
-            let page = store.query(&Query {
-                limit: usize::MAX,
-                ..Default::default()
-            })?;
+            let needs_body = state
+                .groups
+                .iter()
+                .filter(|g| g.enabled)
+                .flat_map(|g| &g.matcher.conditions)
+                .any(|c| {
+                    matches!(
+                        c.field,
+                        s2l_store::Field::Body | s2l_store::Field::Header(_)
+                    )
+                });
             let mut changed = 0usize;
-            for m in page.items {
+            for m in store.snapshot() {
+                let full = if needs_body {
+                    let Some(message) = store.get(m.id)? else {
+                        continue;
+                    };
+                    Some(message.body)
+                } else {
+                    None
+                };
                 let user = m.from.rsplit_once('@').map(|(u, _)| u).unwrap_or(&m.from);
                 let domain = m.from.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
                 let target = s2l_store::Target {
@@ -274,17 +314,16 @@ impl Handler {
                     from_name: &m.from_name,
                     subject: &m.subject,
 
-                    body: &m.preview,
+                    body: full.as_ref().map(|b| b.text.as_str()).unwrap_or(""),
                     rcpt: &m.rcpt,
                     peer_ip: &m.peer,
 
                     group: "",
                     auth_user: &m.auth_user,
-                    headers: &[],
+                    headers: full.as_ref().map(|b| b.headers.as_slice()).unwrap_or(&[]),
                 };
                 let want = state.classify(&target);
-                if want != m.group {
-                    store.set_group(m.id, want)?;
+                if want != m.group && store.set_group(m.id, want)? {
                     changed += 1;
                 }
             }
@@ -299,7 +338,7 @@ impl Handler {
         }
     }
 
-    async fn put_settings(&self, req: &ApiReq) -> Reply {
+    fn put_settings(&self, req: &ApiReq) -> Reply {
         let Ok(patch) = req.json::<config::SettingsPatch>() else {
             return respond::error(
                 400,
@@ -336,9 +375,11 @@ impl Handler {
 
         self.pipeline.trim_retry(retry_queue);
 
-        let store = self.store.clone();
-        if let Ok(Err(e)) = blocking(move || store.set_retention(retention)).await {
-            return respond::error(500, &e.to_string());
+        if let Err(e) = self.store.set_retention(retention) {
+            return respond::error(
+                500,
+                &format!("configuration was saved, but retention cleanup failed: {e}"),
+            );
         }
         respond::ok(&saved)
     }
@@ -671,6 +712,264 @@ pub fn parse_query(req: &ApiReq) -> Query {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
+
+    struct Fixture(Handler);
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "s2l-api-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let settings = Settings::default_for_test();
+            let store = Arc::new(Store::open(&dir, settings.retention()).unwrap());
+            let state = Arc::new(ArcSwap::from_pointee(State::default()));
+            state.load().save(&dir).unwrap();
+            let config_path = dir.join("config.ini");
+            std::fs::write(&config_path, "# preserve this comment\n").unwrap();
+            config::update(&config_path, &settings.as_ini()).unwrap();
+            let settings = Arc::new(ArcSwap::from_pointee(settings));
+            let pipeline = Arc::new(Pipeline::new(
+                store.clone(),
+                state.clone(),
+                settings.clone(),
+                s2l_notify::Client::new(std::time::Duration::from_secs(1)),
+                None,
+                String::new(),
+                String::new(),
+            ));
+            Self(Handler {
+                config_write: Arc::new(tokio::sync::Mutex::new(())),
+                store,
+                state,
+                settings,
+                pipeline,
+                auth: Arc::new(ArcSwap::from_pointee(s2l_web::Auth::new(""))),
+                data_dir: dir,
+                config_path,
+                push_pass: String::new(),
+                smtp: None,
+                version: "test",
+                started_at: 0,
+            })
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0.data_dir).ok();
+        }
+    }
+
+    fn json_req(method: &str, path: &str, body: serde_json::Value) -> ApiReq {
+        ApiReq {
+            method: method.into(),
+            path: path.into(),
+            body: serde_json::to_vec(&body).unwrap(),
+            ..req("")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_configuration_writes_keep_all_updates_on_disk_and_in_memory() {
+        let f = Fixture::new();
+        let h = &f.0;
+        let patches = [
+            serde_json::json!({"max_entries": 37}),
+            serde_json::json!({"max_days": 3}),
+            serde_json::json!({"keep_raw": true}),
+            serde_json::json!({"keep_attachments": true}),
+            serde_json::json!({"retry_queue": 19}),
+            serde_json::json!({"web_url": "https://alerts.test"}),
+        ];
+        let barrier = Arc::new(tokio::sync::Barrier::new(32 + patches.len()));
+        let mut tasks = Vec::new();
+        for i in 0..32 {
+            let api = h.clone();
+            let start = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                api.call(json_req(
+                    "POST",
+                    "groups",
+                    serde_json::json!({"id": 0, "name": format!("group-{i}")}),
+                ))
+                .await
+            }));
+        }
+        for patch in &patches {
+            let api = h.clone();
+            let start = barrier.clone();
+            let body = patch.clone();
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                api.call(json_req("PUT", "settings", body)).await
+            }));
+        }
+        for task in tasks {
+            let reply = task.await.unwrap();
+            assert_eq!(
+                reply.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&reply.body)
+            );
+        }
+        let state = h.state.load();
+        assert_eq!(state.groups.len(), 32);
+        let ids: std::collections::HashSet<_> = state.groups.iter().map(|g| g.id).collect();
+        let names: std::collections::HashSet<_> =
+            state.groups.iter().map(|g| g.name.clone()).collect();
+        assert_eq!(ids.len(), 32);
+        assert_eq!(names.len(), 32);
+        let (disk, warnings) = State::load(&h.data_dir);
+        assert!(warnings.is_empty());
+        assert_eq!(disk, **state);
+        let mut expected = Settings::default_for_test();
+        for patch in patches {
+            expected = serde_json::from_value::<config::SettingsPatch>(patch)
+                .unwrap()
+                .apply(&expected)
+                .unwrap();
+        }
+        assert_eq!(**h.settings.load(), expected);
+        assert_eq!(config::load(&h.config_path).config.settings(), expected);
+        assert_eq!(h.store.retention(), expected.retention());
+        assert!(
+            std::fs::read_to_string(&h.config_path)
+                .unwrap()
+                .starts_with("# preserve this comment\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn all_configuration_routes_wait_for_the_shared_transaction_lock() {
+        let f = Fixture::new();
+        let _guard = f.0.config_write.lock().await;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (method, path) in [
+            ("POST", "groups"),
+            ("PUT", "groups/1"),
+            ("PUT", "groups/order"),
+            ("DELETE", "groups/1"),
+            ("POST", "channels"),
+            ("PUT", "channels/1"),
+            ("DELETE", "channels/1"),
+            ("POST", "rules"),
+            ("PUT", "rules/1"),
+            ("DELETE", "rules/1"),
+            ("PUT", "settings"),
+            ("PUT", "access"),
+        ] {
+            let mut call = f.0.call(json_req(method, path, serde_json::json!({})));
+            assert!(
+                call.as_mut().poll(&mut cx).is_pending(),
+                "{method} {path} must hold the same lock"
+            );
+        }
+        let mut read = f.0.call(json_req("GET", "settings", serde_json::json!({})));
+        assert!(
+            read.as_mut().poll(&mut cx).is_ready(),
+            "reads must remain available during a save"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_configuration_saves_leave_runtime_and_saved_values_unchanged() {
+        let f = Fixture::new();
+        let h = &f.0;
+        let original_state = h.state.load_full();
+        let original_settings = h.settings.load_full();
+        std::fs::create_dir(State::path(&h.data_dir).with_extension("json.tmp")).unwrap();
+        let reply = h
+            .call(json_req(
+                "POST",
+                "groups",
+                serde_json::json!({"id": 0, "name": "unsaved"}),
+            ))
+            .await;
+        assert_eq!(reply.status, 500);
+        assert_eq!(**h.state.load(), *original_state);
+        assert_eq!(State::load(&h.data_dir).0, *original_state);
+        std::fs::create_dir(h.config_path.with_extension("ini.tmp")).unwrap();
+        let reply = h
+            .call(json_req(
+                "PUT",
+                "settings",
+                serde_json::json!({"max_entries": 1}),
+            ))
+            .await;
+        assert_eq!(reply.status, 500);
+        assert_eq!(**h.settings.load(), *original_settings);
+        assert_eq!(h.store.retention(), original_settings.retention());
+        assert_eq!(
+            config::load(&h.config_path).config.settings(),
+            *original_settings
+        );
+    }
+
+    #[tokio::test]
+    async fn regroup_processes_all_records_using_full_body_and_headers() {
+        let f = Fixture::new();
+        let h = &f.0;
+        let state: State = serde_json::from_value(serde_json::json!({"groups": [
+            {"id": 1, "name": "body", "matcher": {"conditions": [{"field": "body", "op": "contains", "value": "beyond-preview"}]}},
+            {"id": 2, "name": "header", "matcher": {"conditions": [{"field": {"header": "X-Device"}, "op": "equals", "value": "ups"}]}}
+        ]})).unwrap();
+        h.state.store(Arc::new(state));
+        for i in 0..550 {
+            let raw = if i % 2 == 0 {
+                format!("Subject: body\r\n\r\n{} beyond-preview", "x".repeat(300))
+            } else {
+                "Subject: header\r\nX-Device: ups\r\n\r\nnormal body".into()
+            };
+            h.store
+                .append(s2l_store::NewMessage {
+                    received_at: log::now_ms(),
+                    envelope_from: "device@local".into(),
+                    rcpt: vec!["log@local".into()],
+                    peer_ip: "127.0.0.1".into(),
+                    origin: String::new(),
+                    auth_user: String::new(),
+                    size: raw.len(),
+                    mail: s2l_mail::parse(raw.as_bytes()),
+                    group: None,
+                    raw: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            h.store
+                .query(&Query {
+                    limit: usize::MAX,
+                    ..Default::default()
+                })
+                .unwrap()
+                .items
+                .len(),
+            500
+        );
+        for changed in [550, 0] {
+            let reply = h
+                .call(json_req("POST", "regroup", serde_json::json!({})))
+                .await;
+            assert_eq!(reply.status, 200);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap()["changed"],
+                changed
+            );
+        }
+        let reopened = Store::open(&h.data_dir, h.settings.load().retention()).unwrap();
+        let records = reopened.snapshot();
+        assert_eq!(records.len(), 550);
+        for record in records {
+            assert_eq!(record.group, Some(if record.id % 2 == 1 { 1 } else { 2 }));
+        }
+    }
 
     fn req(query: &str) -> ApiReq {
         ApiReq {

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::router::{self, Route};
@@ -159,7 +159,7 @@ pub struct Head {
     pub body: Vec<u8>,
 }
 
-async fn read_request(sock: &mut TcpStream) -> Result<Option<Head>, Reply> {
+async fn read_request(sock: &mut (impl AsyncRead + Unpin)) -> Result<Option<Head>, Reply> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 8192];
 
@@ -175,14 +175,20 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Head>, Reply> {
             return Err(respond::error(400, "incomplete request"));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_HEAD {
-            return Err(respond::error(413, "request headers too large"));
-        }
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(&buf) {
-            Ok(httparse::Status::Complete(n)) => break n,
-            Ok(httparse::Status::Partial) => continue,
+            Ok(httparse::Status::Complete(n)) => {
+                if n > MAX_HEAD {
+                    return Err(respond::error(413, "request headers too large"));
+                }
+                break n;
+            }
+            Ok(httparse::Status::Partial) => {
+                if buf.len() > MAX_HEAD {
+                    return Err(respond::error(413, "request headers too large"));
+                }
+            }
             Err(_) => return Err(respond::error(400, "malformed request")),
         }
     };
@@ -221,21 +227,22 @@ async fn read_request(sock: &mut TcpStream) -> Result<Option<Head>, Reply> {
     let accepts_gzip = get("accept-encoding").is_some_and(|v| v.contains("gzip"));
     let if_none_match = get("if-none-match");
 
-    let mut body = buf[head_len..].to_vec();
+    let mut body = buf[head_len..]
+        .iter()
+        .copied()
+        .take(content_length)
+        .collect::<Vec<_>>();
     while body.len() < content_length {
+        let remaining = (content_length - body.len()).min(chunk.len());
         let n = sock
-            .read(&mut chunk)
+            .read(&mut chunk[..remaining])
             .await
             .map_err(|_| respond::error(400, "read failed"))?;
         if n == 0 {
             return Err(respond::error(400, "incomplete request body"));
         }
         body.extend_from_slice(&chunk[..n]);
-        if body.len() > MAX_BODY {
-            return Err(respond::error(413, "request body too large"));
-        }
     }
-    body.truncate(content_length);
 
     Ok(Some(Head {
         method,
@@ -259,5 +266,94 @@ where
 {
     fn call(&self, req: ApiReq) -> crate::ApiFuture {
         self(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct Fragments(VecDeque<Vec<u8>>);
+
+    impl AsyncRead for Fragments {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            while self.0.front().is_some_and(Vec::is_empty) {
+                self.0.pop_front();
+            }
+            if let Some(front) = self.0.front_mut() {
+                let n = front.len().min(buf.remaining());
+                buf.put_slice(&front[..n]);
+                front.drain(..n);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn request(head_len: usize, body_len: usize) -> Vec<u8> {
+        let start = format!(
+            "POST /stmp2log/api/groups?q=test HTTP/1.1\r\nContent-Length: {body_len}\r\nX-Padding: "
+        );
+        let mut raw = start.into_bytes();
+        raw.resize(head_len - 4, b'x');
+        raw.extend_from_slice(b"\r\n\r\n");
+        raw.extend(std::iter::repeat_n(b'z', body_len));
+        raw
+    }
+
+    #[tokio::test]
+    async fn header_and_body_limits_are_independent_of_read_fragmentation() {
+        for head_len in [14981, MAX_HEAD - 1, MAX_HEAD, MAX_HEAD + 1] {
+            let raw = request(head_len, 8192);
+            for split in [0, 1, 8191, head_len - 4, head_len - 1, head_len, raw.len()] {
+                let mut reader = Fragments([raw[..split].to_vec(), raw[split..].to_vec()].into());
+                let result = read_request(&mut reader).await;
+                if head_len > MAX_HEAD {
+                    assert_eq!(result.err().unwrap().status, 413);
+                } else {
+                    let h = result.unwrap().unwrap();
+                    assert_eq!(
+                        h.body,
+                        vec![b'z'; 8192],
+                        "split={split}, head_len={head_len}"
+                    );
+                    assert_eq!(h.path, "/stmp2log/api/groups");
+                    assert_eq!(h.query, "q=test");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_body_limit_ignores_trailing_bytes_but_rejects_oversize_and_truncation() {
+        let mut raw = request(100, MAX_BODY);
+        raw.extend_from_slice(b"extra bytes after the declared body");
+        let mut reader = Fragments([raw].into());
+        assert_eq!(
+            read_request(&mut reader).await.unwrap().unwrap().body.len(),
+            MAX_BODY
+        );
+        let mut reader = Fragments([request(100, MAX_BODY + 1)[..100].to_vec()].into());
+        assert_eq!(read_request(&mut reader).await.err().unwrap().status, 413);
+        let mut truncated = request(100, 3);
+        truncated.pop();
+        let mut reader = Fragments([truncated].into());
+        assert_eq!(read_request(&mut reader).await.err().unwrap().status, 400);
+        let mut reader = Fragments(
+            [b"POST / HTTP/1.1\r\nX: "
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(b'x', MAX_HEAD))
+                .collect()]
+            .into(),
+        );
+        assert_eq!(read_request(&mut reader).await.err().unwrap().status, 413);
     }
 }

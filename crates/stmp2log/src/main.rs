@@ -125,8 +125,6 @@ fn run(config_path: &std::path::Path) -> Result<(), String> {
         )
     })?;
 
-    s2l_smtp::install_crypto_provider();
-
     let (state, warnings) = state::State::load(&cfg.data);
     for w in &warnings {
         log::warn(w);
@@ -331,6 +329,7 @@ async fn start_web(
     let auth = Arc::new(ArcSwap::from_pointee(s2l_web::Auth::new(&cfg.web_pass)));
 
     let handler = api::Handler {
+        config_write: Arc::new(tokio::sync::Mutex::new(())),
         store,
         state,
         settings,

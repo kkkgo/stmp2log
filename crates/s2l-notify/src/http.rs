@@ -55,12 +55,23 @@ pub struct Client {
     trace: bool,
 }
 
+pub(crate) fn tls_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    #[expect(
+        deprecated,
+        reason = "Keep ring for the embedded musl targets; rustls 0.23 deprecates it for lack of post-quantum support"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default rustls protocol versions")
+}
+
 impl Client {
     pub fn new(timeout: Duration) -> Self {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let tls = rustls::ClientConfig::builder()
+        let tls = tls_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         Self {
@@ -253,8 +264,15 @@ fn parse_response(raw: &[u8]) -> Result<(Response, Option<String>), HttpError> {
     let body = if chunked {
         dechunk(rest)?
     } else {
-        match header("content-length").and_then(|v| v.parse::<usize>().ok()) {
-            Some(n) => rest.get(..n.min(rest.len())).unwrap_or(rest).to_vec(),
+        match header("content-length") {
+            Some(value) => {
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| HttpError::Protocol("invalid content-length".into()))?;
+                rest.get(..n)
+                    .ok_or_else(|| HttpError::Protocol("truncated response body".into()))?
+                    .to_vec()
+            }
             None => rest.to_vec(),
         }
     };
@@ -283,16 +301,31 @@ fn dechunk(mut buf: &[u8]) -> Result<Vec<u8>, HttpError> {
 
         buf = &buf[nl + 2..];
         if size == 0 {
-            return Ok(out);
+            loop {
+                let end = buf
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .ok_or_else(|| HttpError::Protocol("truncated chunk trailers".into()))?;
+                if end == 0 {
+                    return Ok(out);
+                }
+                if !buf[..end].contains(&b':') {
+                    return Err(HttpError::Protocol("malformed chunk trailer".into()));
+                }
+                buf = &buf[end + 2..];
+            }
         }
-        if out.len() + size > MAX_BODY {
+        if size > MAX_BODY.saturating_sub(out.len()) {
             return Err(HttpError::TooLarge);
         }
         let data = buf
             .get(..size)
             .ok_or_else(|| HttpError::Protocol("truncated chunk".into()))?;
         out.extend_from_slice(data);
-        buf = buf.get(size + 2..).unwrap_or(&[]);
+        buf = buf
+            .get(size..)
+            .and_then(|b| b.strip_prefix(b"\r\n"))
+            .ok_or_else(|| HttpError::Protocol("missing chunk terminator".into()))?;
     }
 }
 
@@ -408,6 +441,47 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(r.json()["errcode"], 0);
         assert!(redir.is_none());
+    }
+
+    #[test]
+    fn truncated_or_invalid_content_lengths_are_not_successes() {
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n1234".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n".as_slice(),
+        ] {
+            assert!(
+                parse_response(raw).is_err(),
+                "an incomplete response must never count as delivery"
+            );
+        }
+        assert_eq!(
+            parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345")
+                .unwrap()
+                .0
+                .body,
+            b"12345"
+        );
+    }
+
+    #[test]
+    fn chunked_responses_require_complete_framing_and_allow_trailers() {
+        for body in [
+            "1\r\nxXX0\r\n\r\n",
+            "0\r\n",
+            "1\r\nx\r\n",
+            "1\r\nx\r\n0\r\nX-Test: x\r\n",
+            "1\r\nx\r\nffffffffffffffff\r\n",
+        ] {
+            assert!(
+                dechunk(body.as_bytes()).is_err(),
+                "truncated or oversized chunks must fail: {body:?}"
+            );
+        }
+        assert_eq!(
+            dechunk(b"1;ext=yes\r\nx\r\n0\r\nX-Test: x\r\n\r\n").unwrap(),
+            b"x"
+        );
     }
 
     #[test]

@@ -419,59 +419,6 @@ pub fn build(ch: &Channel, p: &Payload, now_ms: i64) -> Option<Built> {
 }
 
 pub fn check(ch: &Channel, resp: &http::Response) -> Result<(), String> {
-    let json = resp.json();
-    let field_err = |code_key: &str, msg_key: &str| -> Option<String> {
-        let code = json.get(code_key)?;
-        let ok = code.as_i64() == Some(0);
-        if ok {
-            return None;
-        }
-        let msg = json
-            .get(msg_key)
-            .and_then(|m| m.as_str())
-            .unwrap_or("unknown error");
-        Some(format!("{code_key} {code}: {msg}"))
-    };
-
-    match ch {
-        Channel::DingTalk { .. } | Channel::WeCom { .. } => {
-            if let Some(e) = field_err("errcode", "errmsg") {
-                return Err(e);
-            }
-        }
-        Channel::Feishu { .. } => {
-            if let Some(e) = field_err("code", "msg") {
-                return Err(e);
-            }
-
-            if let Some(sc) = json.get("StatusCode").and_then(|v| v.as_i64()) {
-                if sc != 0 {
-                    return Err(format!("StatusCode {sc}"));
-                }
-            }
-        }
-        Channel::ServerChan { .. } => {
-            if let Some(e) = field_err("code", "message").or_else(|| field_err("code", "error")) {
-                return Err(e);
-            }
-        }
-        Channel::AliyunSms { .. } => {
-            if let Some(code) = json.get("Code").and_then(|v| v.as_str()) {
-                if code != "OK" {
-                    let msg = json
-                        .get("Message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown error");
-                    return Err(format!("{code}: {msg}"));
-                }
-            }
-        }
-
-        Channel::Ntfy { .. } | Channel::Bark { .. } | Channel::Telegram { .. } => {}
-
-        Channel::Email { .. } => {}
-    }
-
     if !(200..300).contains(&resp.status) {
         let hint = resp.text();
         let hint = hint.trim();
@@ -481,7 +428,54 @@ pub fn check(ch: &Channel, resp: &http::Response) -> Result<(), String> {
             format!("HTTP {}: {}", resp.status, truncate(hint, 200))
         });
     }
-    Ok(())
+
+    let json = resp.json();
+    let require_zero = |key: &str, message_keys: &[&str]| -> Result<(), String> {
+        let code = json
+            .get(key)
+            .ok_or_else(|| format!("missing {key} in the notification response"))?;
+        if code.as_i64() == Some(0) {
+            return Ok(());
+        }
+        let msg = message_keys
+            .iter()
+            .find_map(|k| json.get(k).and_then(|v| v.as_str()))
+            .unwrap_or("invalid or unsuccessful response");
+        Err(format!("{key} {code}: {msg}"))
+    };
+
+    match ch {
+        Channel::DingTalk { .. } | Channel::WeCom { .. } => require_zero("errcode", &["errmsg"]),
+        Channel::Feishu { .. } => {
+            if json.get("code").is_some() {
+                require_zero("code", &["msg"])?;
+                if json.get("StatusCode").is_some() {
+                    require_zero("StatusCode", &["StatusMessage"])?;
+                }
+                Ok(())
+            } else {
+                require_zero("StatusCode", &["StatusMessage"])
+            }
+        }
+        Channel::ServerChan { .. } => require_zero("code", &["message", "error"]),
+        Channel::AliyunSms { .. } => {
+            if json.get("Code").and_then(|v| v.as_str()) == Some("OK") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Code {}: {}",
+                    json.get("Code").unwrap_or(&serde_json::Value::Null),
+                    json.get("Message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("missing success confirmation")
+                ))
+            }
+        }
+        Channel::Ntfy { .. }
+        | Channel::Bark { .. }
+        | Channel::Telegram { .. }
+        | Channel::Email { .. } => Ok(()),
+    }
 }
 
 fn sctp_uid(key: &str) -> Option<String> {
@@ -944,6 +938,49 @@ mod tests {
         let err = check(&ch, &resp(502, "<html>Bad Gateway</html>")).unwrap_err();
         assert!(err.contains("502"));
         assert!(err.contains("Bad Gateway"));
+    }
+
+    #[test]
+    fn providers_require_explicit_success_confirmation() {
+        let cases = [
+            (r#"{"type":"dingtalk","webhook":"x"}"#, r#"{"errcode":0}"#),
+            (r#"{"type":"wecom","key":"x"}"#, r#"{"errcode":0}"#),
+            (r#"{"type":"feishu","webhook":"x"}"#, r#"{"code":0}"#),
+            (r#"{"type":"serverchan","sendkey":"x"}"#, r#"{"code":0}"#),
+            (
+                r#"{"type":"aliyun_sms","access_key_id":"a","access_key_secret":"b","phone_numbers":"c","sign_name":"d","template_code":"e"}"#,
+                r#"{"Code":"OK"}"#,
+            ),
+        ];
+        for (config, success) in cases {
+            let ch: Channel = serde_json::from_str(config).unwrap();
+            assert!(
+                check(&ch, &resp(200, success)).is_ok(),
+                "explicit success must still work: {config}"
+            );
+            for body in [
+                "",
+                "{}",
+                "null",
+                "<html>gateway error</html>",
+                "{",
+                r#"{"errcode":null,"code":"0","Code":0}"#,
+            ] {
+                assert!(
+                    check(&ch, &resp(200, body)).is_err(),
+                    "a response without confirmation must fail: {config} {body}"
+                );
+            }
+        }
+        let ch: Channel = serde_json::from_str(cases[2].0).unwrap();
+        assert!(
+            check(
+                &ch,
+                &resp(200, r#"{"StatusCode":0,"StatusMessage":"success"}"#)
+            )
+            .is_ok()
+        );
+        assert!(check(&ch, &resp(200, r#"{"code":0,"StatusCode":1}"#)).is_err());
     }
 
     #[test]

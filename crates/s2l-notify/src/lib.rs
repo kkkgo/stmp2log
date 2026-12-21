@@ -131,6 +131,86 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn delivery_requires_complete_http_and_explicit_provider_success() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        for (response, ok, retryable) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"errcode\":0}",
+                true,
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"errcode\":0}",
+                false,
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                false,
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"errcode\":0}\r\n0\r\n\r\n",
+                true,
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\n{\"errcode\":0}\r\n0\r\n",
+                false,
+                true,
+            ),
+            (
+                "HTTP/1.1 503 Unavailable\r\nContent-Length: 13\r\n\r\n{\"errcode\":0}",
+                false,
+                true,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ch = Channel::DingTalk {
+                webhook: format!("http://{}/hook", listener.local_addr().unwrap()),
+                secret: String::new(),
+                at_mobiles: vec![],
+                at_all: false,
+            };
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                reader.get_mut().shutdown().await.unwrap();
+            });
+            let out = deliver(
+                &Client::new(Duration::from_secs(2)),
+                &ch,
+                &Payload::default(),
+                1,
+            )
+            .await;
+            server.await.unwrap();
+            assert_eq!(out.ok, ok, "{response:?}: {out:?}");
+            assert_eq!(out.retryable, retryable, "{response:?}: {out:?}");
+            assert_eq!(out.attempts, 1);
+        }
+    }
+
     #[test]
     fn only_transient_failures_are_retried() {
         assert!(is_retryable_status(0), "no response at all is transient");

@@ -89,14 +89,19 @@ fn is_false(b: &bool) -> bool {
 }
 
 pub fn preview_of(text: &str) -> String {
-    let mut out: String = text
+    let mut first = true;
+    let mut chars = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if out.chars().count() > PREVIEW_CHARS {
-        out = out.chars().take(PREVIEW_CHARS).collect::<String>() + "…";
+        .flat_map(|line| {
+            let separator = (!first).then_some(' ');
+            first = false;
+            separator.into_iter().chain(line.chars())
+        });
+    let mut out: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
     out
 }
@@ -104,6 +109,47 @@ pub fn preview_of(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_preview_matches_the_original_whitespace_and_truncation_contract() {
+        fn reference(text: &str) -> String {
+            let full = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if full.chars().count() > PREVIEW_CHARS {
+                full.chars().take(PREVIEW_CHARS).collect::<String>() + "…"
+            } else {
+                full
+            }
+        }
+        let mut samples = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|s| {
+                    ["a", "中", "🙂", " ", "\t", "\r", "\n", "\u{2003}"].map(|c| format!("{s}{c}"))
+                })
+                .collect();
+            samples.extend(level.iter().cloned());
+        }
+        for sample in samples {
+            for prefix in ["", &"温".repeat(159), &"温".repeat(160)] {
+                let text = format!("{prefix}{sample}");
+                assert_eq!(preview_of(&text), reference(&text), "text={text:?}");
+            }
+        }
+        let text = "正文\r\n".repeat(500_000);
+        let got = preview_of(&text);
+        assert_eq!(got, reference(&text));
+        assert!(
+            got.capacity() <= PREVIEW_CHARS * 8,
+            "preview allocation must be bounded by the preview limit"
+        );
+    }
 
     #[test]
     fn preview_collapses_blank_lines() {

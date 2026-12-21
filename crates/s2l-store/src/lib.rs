@@ -142,7 +142,7 @@ impl Store {
         Ok(store)
     }
 
-    pub fn append(&self, msg: NewMessage) -> Result<MetaRec, StoreError> {
+    pub fn append(&self, mut msg: NewMessage) -> Result<MetaRec, StoreError> {
         let mut inner = self.lock();
         let id = inner.next_id;
         inner.next_id += 1;
@@ -165,8 +165,8 @@ impl Store {
         let atts: Vec<Vec<u8>> = msg
             .mail
             .attachments
-            .iter()
-            .filter_map(|a| a.data.clone())
+            .iter_mut()
+            .filter_map(|a| a.data.take())
             .collect();
         let body_of = |spots: &[(u64, u32)]| BodyRec {
             id,
@@ -216,17 +216,16 @@ impl Store {
         Ok(rec)
     }
 
+    pub fn snapshot(&self) -> Vec<MetaRec> {
+        self.lock().index.iter().cloned().collect()
+    }
+
     pub fn query(&self, q: &Query) -> Result<Page, StoreError> {
         let mut q = q.clone();
         q.clamp();
         let inner = self.lock();
 
-        let mut hits: Vec<MetaRec> = inner
-            .index
-            .iter()
-            .filter(|m| q.matches_meta(m))
-            .cloned()
-            .collect();
+        let mut hits: Vec<&MetaRec> = inner.index.iter().filter(|m| q.matches_meta(m)).collect();
 
         if let Some(needle) = q.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let keep = inner.body_matches(&hits, needle)?;
@@ -240,15 +239,21 @@ impl Store {
             Sort::TimeAsc => hits.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id))),
         }
 
-        let items = hits.into_iter().skip(q.offset).take(q.limit).collect();
+        let items = hits
+            .into_iter()
+            .skip(q.offset)
+            .take(q.limit)
+            .cloned()
+            .collect();
         Ok(Page { items, total })
     }
 
     pub fn attachment(&self, id: u64, index: usize) -> Result<Option<Vec<u8>>, StoreError> {
         let inner = self.lock();
-        let Some(meta) = inner.index.iter().find(|m| m.id == id) else {
+        let Ok(pos) = inner.index.binary_search_by_key(&id, |m| m.id) else {
             return Ok(None);
         };
+        let meta = &inner.index[pos];
         let loc = seg::Loc {
             seg: meta.seg,
             off: meta.body_off,
@@ -265,9 +270,10 @@ impl Store {
 
     pub fn get(&self, id: u64) -> Result<Option<Message>, StoreError> {
         let inner = self.lock();
-        let Some(meta) = inner.index.iter().find(|m| m.id == id).cloned() else {
+        let Ok(pos) = inner.index.binary_search_by_key(&id, |m| m.id) else {
             return Ok(None);
         };
+        let meta = inner.index[pos].clone();
         let loc = seg::Loc {
             seg: meta.seg,
             off: meta.body_off,
@@ -308,15 +314,19 @@ impl Store {
 
     pub fn set_group(&self, id: u64, group: Option<u32>) -> Result<bool, StoreError> {
         let mut inner = self.lock();
-        let Some(rec) = inner.index.iter_mut().find(|m| m.id == id) else {
+        let Ok(pos) = inner.index.binary_search_by_key(&id, |m| m.id) else {
             return Ok(false);
         };
+        let rec = &inner.index[pos];
         if rec.group == group {
             return Ok(true);
         }
-        rec.group = group;
-        let line = MetaLine::Msg(Box::new(rec.clone()));
-        inner.segs.append_meta(&line)?;
+        let mut next = rec.clone();
+        next.group = group;
+        inner
+            .segs
+            .append_meta(&MetaLine::Msg(Box::new(next.clone())))?;
+        inner.index[pos] = next;
         Ok(true)
     }
 
@@ -416,15 +426,15 @@ impl Inner {
     }
 
     fn reclaim(&mut self) -> Result<(), StoreError> {
-        let referenced: HashSet<u32> = self.index.iter().map(|m| m.seg).collect();
-        let orphans: Vec<u32> = self
+        let oldest = self.index.iter().map(|m| m.seg).min();
+        let obsolete: Vec<u32> = self
             .segs
             .nums()
             .iter()
             .copied()
-            .filter(|n| !referenced.contains(n))
+            .take_while(|&n| oldest.is_none_or(|first| n < first))
             .collect();
-        for n in orphans {
+        for n in obsolete {
             self.segs.drop_segment(n)?;
         }
         Ok(())
@@ -432,7 +442,7 @@ impl Inner {
 
     fn body_matches(
         &self,
-        candidates: &[MetaRec],
+        candidates: &[&MetaRec],
         needle: &str,
     ) -> Result<HashSet<u64>, StoreError> {
         let needle = needle.to_lowercase();
@@ -824,6 +834,153 @@ mod tests {
     }
 
     #[test]
+    fn failed_group_write_keeps_the_previous_group_in_memory_and_on_disk() {
+        let dir = tmpdir("group-write-failure");
+        let s = open(&dir, 100);
+        let id = s.append(msg(1000, "a@x", "keep", "body")).unwrap().id;
+        drop(s);
+        let s = open(&dir, 100);
+        let path = dir.join("000001.meta");
+        let backup = dir.join("saved.meta.bak");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(s.set_group(id, Some(7)).is_err());
+        assert_eq!(s.get(id).unwrap().unwrap().meta.group, None);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+        drop(s);
+        assert_eq!(open(&dir, 100).get(id).unwrap().unwrap().meta.group, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reclaim_preserves_cross_segment_updates_and_deletions_after_restarts() {
+        let dir = tmpdir("reclaim-history");
+        let s = open(&dir, 100);
+        let large = "x".repeat(2 * 1024 * 1024);
+        let a = s.append(msg(1000, "a@x", "keep", &large)).unwrap();
+        let victim = s.append(msg(1001, "a@x", "delete", &large)).unwrap();
+        let b = s.append(msg(1002, "a@x", "b", "b")).unwrap();
+        s.set_group(a.id, Some(7)).unwrap();
+        s.delete(&[victim.id]).unwrap();
+        let c = s
+            .append(msg(1003, "a@x", "c", &"x".repeat(4 * 1024 * 1024)))
+            .unwrap();
+        let d = s.append(msg(1004, "a@x", "d", "d")).unwrap();
+        assert_eq!((a.seg, victim.seg, b.seg, c.seg, d.seg), (1, 1, 2, 2, 3));
+        s.delete(&[b.id, c.id]).unwrap();
+        drop(s);
+        for _ in 0..2 {
+            let s = open(&dir, 100);
+            assert_eq!(s.get(a.id).unwrap().unwrap().meta.group, Some(7));
+            for id in [victim.id, b.id, c.id] {
+                assert!(
+                    s.get(id).unwrap().is_none(),
+                    "deleted messages must not resurrect"
+                );
+            }
+            assert!(s.get(d.id).unwrap().is_some());
+        }
+
+        let s = open(&dir, 1);
+        assert_eq!(s.len(), 1);
+        assert!(!dir.join("000001.meta").exists());
+        assert!(!dir.join("000002.meta").exists());
+        drop(s);
+        let s = open(&dir, 1);
+        assert_eq!(s.get(d.id).unwrap().unwrap().meta.subject, "d");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_inline_attachment_data_is_ignored_but_downloads_survive() {
+        let dir = tmpdir("legacy-att");
+        let s = open(&dir, 100);
+        let mut m = msg(1000, "a@x", "legacy", "body");
+        m.mail.attachments.push(s2l_mail::AttachmentMeta {
+            filename: "old.bin".into(),
+            mime: "application/octet-stream".into(),
+            size: 3,
+            data: Some(vec![1, 2, 3]),
+        });
+        s.append(m).unwrap();
+        drop(s);
+
+        let path = dir.join("000001.body");
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        body["attachments"][0]["data"] = serde_json::json!([1, 2, 3]);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        std::fs::write(&path, [&bytes[..], b"\n"].concat()).unwrap();
+        let path = dir.join("000001.meta");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta["body_len"] = bytes.len().into();
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let s = open(&dir, 100);
+        let message = s.get(1).unwrap().unwrap();
+        assert!(message.body.attachments[0].data.is_none());
+        let json = serde_json::to_value(&message).unwrap();
+        assert!(
+            json["attachments"][0].get("data").is_none(),
+            "details must not leak inline bytes"
+        );
+        assert_eq!(s.attachment(1, 0).unwrap().unwrap(), [1, 2, 3]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paging_matches_a_reference_with_clock_rewinds_and_deleted_ids() {
+        let dir = tmpdir("paging-reference");
+        let s = open(&dir, 50);
+        let mut all = Vec::new();
+        for i in 0..90 {
+            all.push(
+                s.append(msg(
+                    (i * 17) % 23,
+                    "a@x",
+                    if i % 3 == 0 { "match" } else { "other" },
+                    "text",
+                ))
+                .unwrap(),
+            );
+        }
+        s.delete(&[43, 51, 89]).unwrap();
+        all.retain(|m| m.id > 40 && ![43, 51, 89].contains(&m.id));
+        for sort in [Sort::TimeAsc, Sort::TimeDesc] {
+            for offset in [0, 7, 40, 100] {
+                let q = Query {
+                    sort,
+                    offset,
+                    limit: 7,
+                    subject: Some("match".into()),
+                    ..Default::default()
+                };
+                let mut expected: Vec<_> = all.iter().filter(|m| m.subject == "match").collect();
+                expected.sort_by_key(|m| (m.ts, m.id));
+                if sort == Sort::TimeDesc {
+                    expected.reverse();
+                }
+                let got = s.query(&q).unwrap();
+                assert_eq!(got.total, expected.len());
+                assert_eq!(
+                    got.items.iter().map(|m| m.id).collect::<Vec<_>>(),
+                    expected
+                        .into_iter()
+                        .skip(offset)
+                        .take(7)
+                        .map(|m| m.id)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        for id in 1..=92 {
+            assert_eq!(s.get(id).unwrap().is_some(), all.iter().any(|m| m.id == id));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn attachment_bytes_round_trip_and_stay_out_of_the_body_file() {
         let dir = tmpdir("att");
         let s = open(&dir, 100);
@@ -853,9 +1010,16 @@ mod tests {
         assert!(s.attachment(99, 0).unwrap().is_none(), "unknown id is None");
 
         let body = std::fs::read(dir.join("000001.body")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for att in json["attachments"].as_array().unwrap() {
+            assert!(
+                att.get("data").is_none(),
+                "attachment bytes leaked into the body JSON"
+            );
+        }
         assert!(
-            !body.windows(5).any(|w| w == b"hello"),
-            "attachment bytes leaked into the body file"
+            body.len() < 1024,
+            "metadata should not scale with attachment bytes"
         );
         assert!(dir.join("000001.att").exists());
         std::fs::remove_dir_all(&dir).ok();

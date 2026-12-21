@@ -524,7 +524,6 @@ mod tests {
     }
 
     fn rustls_config() -> rustls::ServerConfig {
-        crate::install_crypto_provider();
         let dir = std::env::temp_dir().join(format!(
             "s2l-verdict-{}",
             std::time::SystemTime::now()

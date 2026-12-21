@@ -163,32 +163,20 @@ impl Condition {
 }
 
 fn glob(hay: &str, pat: &str) -> bool {
-    let h: Vec<char> = hay.chars().collect();
-    let p: Vec<char> = pat.chars().collect();
-    let (mut hi, mut pi) = (0usize, 0usize);
-
-    let (mut star, mut star_hi) = (usize::MAX, 0usize);
-
-    while hi < h.len() {
-        if pi < p.len() && (p[pi] == h[hi]) {
-            hi += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            star_hi = hi;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            star_hi += 1;
-            hi = star_hi;
-        } else {
-            return false;
+    let mut parts = pat.split('*').peekable();
+    let Some(mut rest) = hay.strip_prefix(parts.next().unwrap_or("")) else {
+        return false;
+    };
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return rest.ends_with(part);
         }
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    rest.is_empty()
 }
 
 #[cfg(test)]
@@ -433,6 +421,52 @@ mod tests {
         assert!(glob("abc", "a*"));
         assert!(!glob("abc", ""));
         assert!(glob("", ""));
+    }
+
+    #[test]
+    fn glob_agrees_with_independent_dynamic_programming_for_unicode_and_stars() {
+        fn reference(hay: &str, pattern: &str) -> bool {
+            let chars: Vec<_> = hay.chars().collect();
+            let mut previous = vec![false; chars.len() + 1];
+            previous[0] = true;
+            for token in pattern.chars() {
+                let mut next = vec![false; chars.len() + 1];
+                next[0] = token == '*' && previous[0];
+                for i in 1..=chars.len() {
+                    next[i] = if token == '*' {
+                        previous[i] || next[i - 1]
+                    } else {
+                        token == chars[i - 1] && previous[i - 1]
+                    };
+                }
+                previous = next;
+            }
+            previous[chars.len()]
+        }
+        let mut words = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..5 {
+            level = level
+                .iter()
+                .flat_map(|word| ['a', '*', '中'].map(|c| format!("{word}{c}")))
+                .collect();
+            words.extend(level.iter().cloned());
+        }
+        for hay in &words {
+            for pattern in &words {
+                assert_eq!(
+                    glob(hay, pattern),
+                    reference(hay, pattern),
+                    "hay={hay:?}, pattern={pattern:?}"
+                );
+            }
+        }
+        assert!(glob("*hello", "*"));
+        assert!(!glob("a", "a*a"), "literal fragments cannot overlap");
+        assert!(!glob(
+            &"a".repeat(100_000),
+            &format!("*{}b*", "a".repeat(50_000))
+        ));
     }
 
     #[test]

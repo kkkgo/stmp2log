@@ -93,14 +93,13 @@ impl Segments {
             Err(e) => return Err(e.into()),
         };
         let mut out = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(rec) = serde_json::from_str::<crate::MetaLine>(&line) {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if let Ok(rec) = serde_json::from_slice::<crate::MetaLine>(&line) {
                 out.push(rec);
             }
+            line.clear();
         }
         Ok(out)
     }
@@ -126,11 +125,13 @@ impl Segments {
             Err(e) => return Err(e.into()),
         };
 
-        for line in BufReader::with_capacity(64 * 1024, file).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(rec) = serde_json::from_str::<crate::BodyRec>(&line) {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if let Ok(rec) = serde_json::from_slice::<crate::BodyRec>(&line) {
                 f(rec);
             }
+            line.clear();
         }
         Ok(())
     }
@@ -198,9 +199,13 @@ impl Segments {
         if self.cur.as_ref().is_some_and(|c| c.num == n) {
             return Ok(());
         }
-        let _ = fs::remove_file(self.meta_path(n));
-        let _ = fs::remove_file(self.body_path(n));
-        let _ = fs::remove_file(self.att_path(n));
+        for path in [self.body_path(n), self.att_path(n), self.meta_path(n)] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         self.nums.retain(|&x| x != n);
         Ok(())
     }
@@ -215,52 +220,72 @@ impl Segments {
     }
 
     fn ensure_open(&mut self, incoming: u64) -> Result<(), StoreError> {
-        let need_roll = match &self.cur {
-            None => true,
-            Some(c) => c.body_len + incoming > MAX_BODY_BYTES || c.records >= MAX_RECORDS,
-        };
-        if !need_roll {
-            return Ok(());
+        if self.cur.is_none() {
+            self.open_segment(self.nums.last().copied().unwrap_or(1))?;
         }
+        let current = self.cur.as_ref().expect("the current segment is open");
 
-        let num = match self.nums.last() {
-            Some(&last) if self.cur.is_none() => last,
-            Some(&last) => last + 1,
-            None => 1,
-        };
-        if !self.nums.contains(&num) {
-            self.nums.push(num);
-            self.nums.sort_unstable();
+        if current.body_len > 0
+            && (current.body_len.saturating_add(incoming) > MAX_BODY_BYTES
+                || current.records >= MAX_RECORDS)
+        {
+            let next = current
+                .num
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("segment numbers exhausted"))?;
+            self.open_segment(next)?;
         }
+        Ok(())
+    }
 
-        let meta = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.meta_path(num))?;
-        let body = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.body_path(num))?;
+    fn open_segment(&mut self, num: u32) -> Result<(), StoreError> {
+        let meta = open_jsonl(&self.meta_path(num))?;
+        let mut body = open_jsonl(&self.body_path(num))?;
         let body_len = body.metadata()?.len();
 
-        let records = if body_len > 0 { MAX_RECORDS } else { 0 };
-        let full = body_len + incoming > MAX_BODY_BYTES;
-
+        let mut records = 0;
+        body.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::new(&body);
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            records += buf.iter().filter(|&&b| b == b'\n').count();
+            let len = buf.len();
+            reader.consume(len);
+        }
         self.cur = Some(Open {
             num,
             meta: BufWriter::new(meta),
             body: BufWriter::new(body),
             body_len,
-            records: if full { records } else { 0 },
+            records,
             att: None,
             att_len: 0,
         });
-
-        if full {
-            return self.ensure_open(incoming);
+        if !self.nums.contains(&num) {
+            self.nums.push(num);
         }
         Ok(())
     }
+}
+
+fn open_jsonl(path: &Path) -> Result<File, std::io::Error> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -284,6 +309,115 @@ mod tests {
             text: text.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn oversized_incoming_data_rolls_at_most_once_and_remains_readable() {
+        let dir = tmp();
+        let mut s = Segments::open(&dir).unwrap();
+        for size in [MAX_BODY_BYTES - 4097, MAX_BODY_BYTES - 4096, MAX_BODY_BYTES] {
+            let att = vec![7; size as usize];
+            let id = s.nums().len() as u64 + 1;
+            let loc = s
+                .append(
+                    &[att],
+                    |spots| BodyRec {
+                        id,
+                        text: "body".into(),
+                        att_spots: spots.to_vec(),
+                        ..Default::default()
+                    },
+                    |l| MetaLine::Del { id: l.off },
+                )
+                .unwrap();
+            let body = s.read_body_at(loc).unwrap().unwrap();
+            let (off, len) = body.att_spots[0];
+            assert_eq!(
+                s.read_att(loc.seg, off, len).unwrap().unwrap(),
+                vec![7; size as usize]
+            );
+            assert!(
+                s.nums().len() <= id as usize,
+                "one append must create at most one segment"
+            );
+        }
+        drop(s);
+        let mut s = Segments::open(&dir).unwrap();
+        let previous = s.nums().len();
+        s.ensure_open(MAX_BODY_BYTES + 4096).unwrap();
+        assert!(
+            s.nums().len() <= previous + 1,
+            "reopening must not recurse on oversized input"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reopening_preserves_the_record_count_limit() {
+        let dir = tmp();
+        for _ in 0..2 {
+            let mut s = Segments::open(&dir).unwrap();
+            for i in 0..MAX_RECORDS / 2 {
+                s.append(&[], |_| body(i as u64, "x"), |_| MetaLine::Del { id: 0 })
+                    .unwrap();
+            }
+        }
+        let mut s = Segments::open(&dir).unwrap();
+        let loc = s
+            .append(&[], |_| body(99, "new"), |_| MetaLine::Del { id: 0 })
+            .unwrap();
+        assert_eq!(
+            loc.seg, 2,
+            "restarts must not bypass the per-segment record limit"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appends_after_truncated_or_unterminated_lines_survive_reopen_and_search() {
+        for tail in [b"{\"id\":".as_slice(), b"{\"text\":\"\xe4\xb8".as_slice()] {
+            let dir = tmp();
+            let first = {
+                let mut s = Segments::open(&dir).unwrap();
+                s.append(&[], |_| body(1, "first"), |_| MetaLine::Del { id: 1 })
+                    .unwrap()
+            };
+            for ext in ["meta", "body"] {
+                OpenOptions::new()
+                    .append(true)
+                    .open(dir.join(format!("000001.{ext}")))
+                    .unwrap()
+                    .write_all(tail)
+                    .unwrap();
+            }
+            let second = {
+                let mut s = Segments::open(&dir).unwrap();
+                s.append(&[], |_| body(2, "second"), |_| MetaLine::Del { id: 2 })
+                    .unwrap()
+            };
+            let s = Segments::open(&dir).unwrap();
+            assert_eq!(s.read_meta(1).unwrap().len(), 2);
+            assert_eq!(s.read_body_at(first).unwrap().unwrap().text, "first");
+            assert_eq!(s.read_body_at(second).unwrap().unwrap().text, "second");
+            let mut ids = Vec::new();
+            s.stream_body(1, |b| ids.push(b.id)).unwrap();
+            assert_eq!(
+                ids,
+                [1, 2],
+                "search and direct reads must agree after tail recovery"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        let dir = tmp();
+        fs::write(dir.join("000001.meta"), b"{\"t\":\"d\",\"id\":1}").unwrap();
+        let mut s = Segments::open(&dir).unwrap();
+        s.append_meta(&MetaLine::Del { id: 2 }).unwrap();
+        assert_eq!(
+            s.read_meta(1).unwrap().len(),
+            2,
+            "a complete JSON value without LF must survive"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

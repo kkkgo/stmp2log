@@ -39,6 +39,14 @@ pub fn load_or_create(data: &Path, names: &[String]) -> Result<Arc<ServerConfig>
     }
 }
 
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
+    #[expect(
+        deprecated,
+        reason = "Keep ring for the embedded musl targets; rustls 0.23 deprecates it for lack of post-quantum support"
+    )]
+    rustls::crypto::ring::default_provider()
+}
+
 fn build(paths: &Paths) -> Result<Arc<ServerConfig>, SmtpError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&paths.cert)
         .map_err(|e| SmtpError::Tls(format!("could not read {}: {e}", paths.cert.display())))?
@@ -52,7 +60,9 @@ fn build(paths: &Paths) -> Result<Arc<ServerConfig>, SmtpError> {
     let key = PrivateKeyDer::from_pem_file(&paths.key)
         .map_err(|e| SmtpError::Tls(format!("could not read {}: {e}", paths.key.display())))?;
 
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SmtpError::Tls(format!("could not configure TLS protocol versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| SmtpError::Tls(format!("the certificate and key do not match: {e}")))?;

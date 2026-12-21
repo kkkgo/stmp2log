@@ -239,10 +239,10 @@ async fn upgrade(client: &Client, io: Io, host: &str, skip_verify: bool) -> Resu
 }
 
 fn insecure_config() -> Arc<rustls::ClientConfig> {
-    let provider = rustls::crypto::ring::default_provider();
-    let algs = provider.signature_verification_algorithms;
+    let builder = crate::http::tls_builder();
+    let algs = builder.crypto_provider().signature_verification_algorithms;
     Arc::new(
-        rustls::ClientConfig::builder()
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(algs)))
             .with_no_client_auth(),
@@ -766,6 +766,46 @@ mod tests {
         assert_eq!(EmailTls::Tls.default_port(), 465);
         assert_eq!(EmailTls::StartTls.default_port(), 587);
         assert_eq!(EmailTls::None.default_port(), 25);
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_smtp_server_requires_an_explicit_opt_out_on_each_connection() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let client = Client::new(Duration::from_secs(5));
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let server =
+                rustls::ServerConfig::builder_with_provider(client.tls().crypto_provider().clone())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![identity.cert.der().clone()],
+                        PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
+                    )
+                    .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+
+            for skip_verify in [false, true, false] {
+                let (outgoing, incoming) = tokio::io::duplex(16 * 1024);
+                let (connected, accepted) = tokio::time::timeout(client.timeout(), async {
+                    tokio::join!(
+                        upgrade(&client, Box::new(outgoing), "localhost", skip_verify),
+                        acceptor.accept(incoming)
+                    )
+                })
+                .await
+                .expect("TLS handshake timed out");
+                if skip_verify {
+                    connected.unwrap();
+                    accepted.unwrap();
+                } else {
+                    assert!(matches!(connected, Err(SmtpError::Tls(_, ref e))
+                        if e.kind() == std::io::ErrorKind::InvalidData));
+                }
+            }
+        }
     }
 
     #[test]

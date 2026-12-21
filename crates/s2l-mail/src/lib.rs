@@ -41,6 +41,7 @@ pub struct AttachmentMeta {
 
     pub size: usize,
 
+    #[serde(skip)]
     pub data: Option<Vec<u8>>,
 }
 
@@ -73,6 +74,21 @@ pub fn parse_with(raw: &[u8], opts: Options) -> Mail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_extended_filenames_preserve_unicode_without_panicking() {
+        for name in ["%中", "%A中", "%é", "%🙂", "%", "%G0", "中%"] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename*=utf-8''{name}\r\n\r\n\
+                 payload\r\n--b--\r\n"
+            );
+            let mail = parse(raw.as_bytes());
+            assert_eq!(mail.attachments.len(), 1);
+            assert_eq!(mail.attachments[0].filename, name);
+        }
+    }
 
     #[test]
     fn parses_a_plain_alert() {
